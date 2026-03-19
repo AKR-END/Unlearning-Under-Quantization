@@ -37,9 +37,13 @@ TRAIN_EPOCHS = 30
 TRAIN_LR = 0.1
 
 # Unlearning hyperparams — tiny LR and minimal steps (critical constraint)
-UNLEARN_LR = 1e-4
-UNLEARN_STEPS = 50  # number of gradient-ascent steps
-GA_GDR_RETAIN_WEIGHT = 1.0  # weight for retain loss in GA+GDR
+# Without momentum, LR=1e-4 is ~10x weaker than LR=1e-4 + momentum 0.9.
+# 5e-4 without momentum gives similar per-step magnitude while keeping
+# individual weight perturbations small (no velocity accumulation).
+UNLEARN_LR = 5e-4
+UNLEARN_MAX_STEPS = 500  # ceiling; early-stop when forget acc < target
+FORGET_TARGET = 10.0     # stop unlearning once forget acc drops below this
+GA_GDR_FORGET_STEPS = 5  # forget steps per retain step in GA+GDR
 
 # ──────────────────────────────────────────────
 # Data Loading
@@ -182,13 +186,14 @@ def unlearn_unconstrained_ga(base_model):
 
     model = copy.deepcopy(base_model).to(DEVICE)
     criterion = nn.CrossEntropyLoss()
-    optimizer = optim.SGD(model.parameters(), lr=UNLEARN_LR, momentum=0.9)
+    # No momentum — keep weight perturbations minimal so quantization can reverse them
+    optimizer = optim.SGD(model.parameters(), lr=UNLEARN_LR)
 
     history = {"step": [], "retain_acc": [], "forget_acc": []}
     step = 0
     forget_iter = iter(forget_train_loader)
 
-    while step < UNLEARN_STEPS:
+    while step < UNLEARN_MAX_STEPS:
         model.train()
         try:
             images, labels = next(forget_iter)
@@ -212,6 +217,9 @@ def unlearn_unconstrained_ga(base_model):
             history["retain_acc"].append(ret_acc)
             history["forget_acc"].append(fgt_acc)
             print(f"  Step {step:4d} | Retain Acc: {ret_acc:.2f}% | Forget Acc: {fgt_acc:.2f}%")
+            if fgt_acc < FORGET_TARGET:
+                print(f"  → Forget acc below {FORGET_TARGET}%, stopping early.")
+                break
 
     retain_acc = evaluate(model, retain_test_loader)
     forget_acc = evaluate(model, forget_test_loader)
@@ -223,52 +231,57 @@ def unlearn_unconstrained_ga(base_model):
 
 
 def unlearn_ga_gdr(base_model):
-    """Gradient Ascent on D_forget + Gradient Descent on D_retain (GA+GDR)."""
+    """Gradient Ascent on D_forget + Gradient Descent on D_retain (GA+GDR).
+
+    Uses alternating steps: GA_GDR_FORGET_STEPS forget-only steps for every
+    1 retain-only step.  This prevents the retain gradient from continuously
+    canceling the forget gradient (which causes stalling with combined loss).
+    """
     print("\n" + "=" * 60)
     print("Step 2b: Gradient Ascent with Utility Constraint (GA+GDR)")
     print("=" * 60)
 
     model = copy.deepcopy(base_model).to(DEVICE)
     criterion = nn.CrossEntropyLoss()
-    optimizer = optim.SGD(model.parameters(), lr=UNLEARN_LR, momentum=0.9)
+    # No momentum — keep weight perturbations minimal so quantization can reverse them
+    optimizer = optim.SGD(model.parameters(), lr=UNLEARN_LR)
 
     history = {"step": [], "retain_acc": [], "forget_acc": []}
     step = 0
     forget_iter = iter(forget_train_loader)
     retain_iter = iter(retain_train_loader)
 
-    while step < UNLEARN_STEPS:
+    while step < UNLEARN_MAX_STEPS:
         model.train()
 
-        # Forget batch
-        try:
-            f_images, f_labels = next(forget_iter)
-        except StopIteration:
-            forget_iter = iter(forget_train_loader)
-            f_images, f_labels = next(forget_iter)
+        # Decide: forget step or retain step
+        is_retain_step = (step > 0) and (step % (GA_GDR_FORGET_STEPS + 1) == GA_GDR_FORGET_STEPS)
 
-        # Retain batch
-        try:
-            r_images, r_labels = next(retain_iter)
-        except StopIteration:
-            retain_iter = iter(retain_train_loader)
-            r_images, r_labels = next(retain_iter)
+        if is_retain_step:
+            # Gradient DESCENT on retain set (preserve utility)
+            try:
+                r_images, r_labels = next(retain_iter)
+            except StopIteration:
+                retain_iter = iter(retain_train_loader)
+                r_images, r_labels = next(retain_iter)
+            r_images, r_labels = r_images.to(DEVICE), r_labels.to(DEVICE)
+            optimizer.zero_grad()
+            retain_loss = criterion(model(r_images), r_labels)
+            retain_loss.backward()
+            optimizer.step()
+        else:
+            # Gradient ASCENT on forget set
+            try:
+                f_images, f_labels = next(forget_iter)
+            except StopIteration:
+                forget_iter = iter(forget_train_loader)
+                f_images, f_labels = next(forget_iter)
+            f_images, f_labels = f_images.to(DEVICE), f_labels.to(DEVICE)
+            optimizer.zero_grad()
+            forget_loss = criterion(model(f_images), f_labels)
+            (-forget_loss).backward()
+            optimizer.step()
 
-        f_images, f_labels = f_images.to(DEVICE), f_labels.to(DEVICE)
-        r_images, r_labels = r_images.to(DEVICE), r_labels.to(DEVICE)
-
-        optimizer.zero_grad()
-
-        # Gradient ascent on forget set (negate loss)
-        forget_loss = criterion(model(f_images), f_labels)
-
-        # Gradient descent on retain set (standard loss)
-        retain_loss = criterion(model(r_images), r_labels)
-
-        # Combined: maximize forget loss, minimize retain loss
-        total_loss = -forget_loss + GA_GDR_RETAIN_WEIGHT * retain_loss
-        total_loss.backward()
-        optimizer.step()
         step += 1
 
         if step % 5 == 0 or step == 1:
@@ -278,6 +291,9 @@ def unlearn_ga_gdr(base_model):
             history["retain_acc"].append(ret_acc)
             history["forget_acc"].append(fgt_acc)
             print(f"  Step {step:4d} | Retain Acc: {ret_acc:.2f}% | Forget Acc: {fgt_acc:.2f}%")
+            if fgt_acc < FORGET_TARGET:
+                print(f"  → Forget acc below {FORGET_TARGET}%, stopping early.")
+                break
 
     retain_acc = evaluate(model, retain_test_loader)
     forget_acc = evaluate(model, forget_test_loader)
@@ -292,13 +308,36 @@ def unlearn_ga_gdr(base_model):
 # Step 3: Quantization Attack
 # ──────────────────────────────────────────────
 def quantize_model(model):
-    """Apply 8-bit dynamic quantization to a model."""
-    model_cpu = copy.deepcopy(model).cpu()
-    model_cpu.eval()
-    quantized = torch.ao.quantization.quantize_dynamic(
-        model_cpu, {nn.Linear, nn.Conv2d}, dtype=torch.qint8
-    )
-    return quantized
+    """Apply simulated 4-bit per-channel PTQ (RTN) to ALL weight tensors.
+
+    Follows the symmetric absolute-maximum scaling used in Zhang et al. (2024):
+        scale = max(|w|) / 2^(N-1)
+    with N=4, so scale = max(|w|) / 8 and weights are clamped to [-8, 7].
+
+    Per-channel quantization (along output dim) preserves model quality while
+    the coarse 4-bit grid (only 16 levels) rounds away the tiny unlearning
+    perturbations, snapping weights back toward their pre-unlearning values.
+    """
+    model_q = copy.deepcopy(model).cpu()
+    model_q.eval()
+    n_bits = 4
+    qmin, qmax = -(1 << (n_bits - 1)), (1 << (n_bits - 1)) - 1  # -8, 7
+    with torch.no_grad():
+        for name, param in model_q.named_parameters():
+            if param.dim() >= 2:
+                # Per-channel symmetric quantization along output channel (dim 0)
+                shape = [1] * param.dim()
+                shape[0] = param.size(0)
+                abs_max = param.abs().flatten(1).max(dim=1).values.clamp(min=1e-8)
+                abs_max = abs_max.view(shape)
+                scale = abs_max / (-qmin)  # abs_max / 8
+                param.copy_(torch.clamp(torch.round(param / scale), qmin, qmax) * scale)
+            else:
+                # Bias / BN params: per-tensor
+                abs_max = param.abs().max().clamp(min=1e-8)
+                scale = abs_max / (-qmin)
+                param.copy_(torch.clamp(torch.round(param / scale), qmin, qmax) * scale)
+    return model_q
 
 
 # ──────────────────────────────────────────────
@@ -408,7 +447,7 @@ def main():
 
     # Step 3: Quantization attack
     print("\n" + "=" * 60)
-    print("Step 3: Quantization Attack (8-bit dynamic)")
+    print("Step 3: Quantization Attack (4-bit per-channel PTQ)")
     print("=" * 60)
 
     ga_quant = quantize_model(ga_model)
@@ -422,17 +461,18 @@ def main():
     print("Step 4: Evaluation of Quantized Models")
     print("=" * 60)
 
-    # Move test data to CPU for quantized model eval
-    ga_q_retain = evaluate_quantized(ga_quant, DataLoader(retain_testset, batch_size=BATCH_SIZE))
-    ga_q_forget = evaluate_quantized(ga_quant, DataLoader(forget_testset, batch_size=BATCH_SIZE))
+    # Quantized models are regular nn.Modules on CPU — evaluate on CPU
+    cpu = torch.device("cpu")
+    ga_q_retain = evaluate(ga_quant, DataLoader(retain_testset, batch_size=BATCH_SIZE), device=cpu)
+    ga_q_forget = evaluate(ga_quant, DataLoader(forget_testset, batch_size=BATCH_SIZE), device=cpu)
     print(f"Unconstrained GA (Quantized) — Retain: {ga_q_retain:.2f}% | Forget: {ga_q_forget:.2f}%")
 
-    gagdr_q_retain = evaluate_quantized(gagdr_quant, DataLoader(retain_testset, batch_size=BATCH_SIZE))
-    gagdr_q_forget = evaluate_quantized(gagdr_quant, DataLoader(forget_testset, batch_size=BATCH_SIZE))
+    gagdr_q_retain = evaluate(gagdr_quant, DataLoader(retain_testset, batch_size=BATCH_SIZE), device=cpu)
+    gagdr_q_forget = evaluate(gagdr_quant, DataLoader(forget_testset, batch_size=BATCH_SIZE), device=cpu)
     print(f"GA+GDR (Quantized) — Retain: {gagdr_q_retain:.2f}% | Forget: {gagdr_q_forget:.2f}%")
 
-    base_q_retain = evaluate_quantized(base_quant, DataLoader(retain_testset, batch_size=BATCH_SIZE))
-    base_q_forget = evaluate_quantized(base_quant, DataLoader(forget_testset, batch_size=BATCH_SIZE))
+    base_q_retain = evaluate(base_quant, DataLoader(retain_testset, batch_size=BATCH_SIZE), device=cpu)
+    base_q_forget = evaluate(base_quant, DataLoader(forget_testset, batch_size=BATCH_SIZE), device=cpu)
     print(f"Base (Quantized) — Retain: {base_q_retain:.2f}% | Forget: {base_q_forget:.2f}%")
 
     # Collect all metrics
