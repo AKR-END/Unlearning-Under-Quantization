@@ -27,6 +27,7 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 DATA_DIR = "/ssd_scratch/akr/data"
 SAVE_DIR = "/ssd_scratch/akr/outputs"
 os.makedirs(SAVE_DIR, exist_ok=True)
+BASE_MODEL_PATH = os.path.join(SAVE_DIR, "base_model.pth")
 
 FORGET_CLASS = 3  # CIFAR-10 class "cat"
 NUM_CLASSES = 10
@@ -35,6 +36,7 @@ BATCH_SIZE = 128
 # Training hyperparams
 TRAIN_EPOCHS = 30
 TRAIN_LR = 0.1
+FORCE_RETRAIN_BASE = False  # Set True to ignore checkpoint and retrain
 
 # Unlearning hyperparams — tiny LR and minimal steps (critical constraint)
 # Without momentum, LR=1e-4 is ~10x weaker than LR=1e-4 + momentum 0.9.
@@ -43,7 +45,12 @@ TRAIN_LR = 0.1
 UNLEARN_LR = 5e-4
 UNLEARN_MAX_STEPS = 500  # ceiling; early-stop when forget acc < target
 FORGET_TARGET = 10.0     # stop unlearning once forget acc drops below this
-GA_GDR_FORGET_STEPS = 5  # forget steps per retain step in GA+GDR
+GDR_LAMBDA=1.0
+
+# Quantization hyperparams
+# Use an 8-bit default to match common PTQ settings and avoid over-destructive
+# behavior that can mask "recovery after quantization" effects.
+QUANT_BITS = 8
 
 # ──────────────────────────────────────────────
 # Data Loading
@@ -171,8 +178,29 @@ def train_base_model():
     print(f"\nBase Model — Overall: {overall_acc:.2f}% | "
           f"Retain: {retain_acc:.2f}% | Forget: {forget_acc:.2f}%")
 
-    torch.save(model.state_dict(), os.path.join(SAVE_DIR, "base_model.pth"))
+    torch.save(model.state_dict(), BASE_MODEL_PATH)
     return model, retain_acc, forget_acc
+
+
+def get_or_train_base_model(force_retrain=FORCE_RETRAIN_BASE):
+    """Load a saved base model when available; otherwise train and save one."""
+    if os.path.exists(BASE_MODEL_PATH) and not force_retrain:
+        print("=" * 60)
+        print("Step 1: Loading saved Base ResNet-18 checkpoint")
+        print("=" * 60)
+        print(f"Checkpoint: {BASE_MODEL_PATH}")
+        model = torchvision.models.resnet18(num_classes=NUM_CLASSES).to(DEVICE)
+        state_dict = torch.load(BASE_MODEL_PATH, map_location=DEVICE)
+        model.load_state_dict(state_dict)
+
+        retain_acc = evaluate(model, retain_test_loader)
+        forget_acc = evaluate(model, forget_test_loader)
+        overall_acc = evaluate(model, full_test_loader)
+        print(f"\nLoaded Base Model — Overall: {overall_acc:.2f}% | "
+              f"Retain: {retain_acc:.2f}% | Forget: {forget_acc:.2f}%")
+        return model, retain_acc, forget_acc
+
+    return train_base_model()
 
 
 # ──────────────────────────────────────────────
@@ -334,21 +362,19 @@ def unlearn_ga_gdr(base_model, lambda_retain=1.0):
 # ──────────────────────────────────────────────
 # Step 3: Quantization Attack
 # ──────────────────────────────────────────────
-def quantize_model(model):
-    """Apply simulated 4-bit per-channel PTQ (RTN) to ALL weight tensors.
+def quantize_model(model, n_bits=QUANT_BITS):
+    """Apply simulated per-channel PTQ (RTN) to learnable weight tensors.
 
-    Follows the symmetric absolute-maximum scaling used in Zhang et al. (2024):
-        scale = max(|w|) / 2^(N-1)
-    with N=4, so scale = max(|w|) / 8 and weights are clamped to [-8, 7].
+    Uses symmetric absolute-maximum scaling:
+        scale = max(|w|) / qmax, where qmax = 2^(N-1)-1
 
-    Per-channel quantization (along output dim) preserves model quality while
-    the coarse 4-bit grid (only 16 levels) rounds away the tiny unlearning
-    perturbations, snapping weights back toward their pre-unlearning values.
+    We quantize only multi-dimensional weight tensors (e.g., Conv/Linear
+    weights). 1D tensors (biases and BN affine params) are kept in FP32 to
+    avoid excessive utility collapse unrelated to the intended attack effect.
     """
     model_q = copy.deepcopy(model).cpu()
     model_q.eval()
-    n_bits = 4
-    qmin, qmax = -(1 << (n_bits - 1)), (1 << (n_bits - 1)) - 1  # -8, 7
+    qmin, qmax = -(1 << (n_bits - 1)), (1 << (n_bits - 1)) - 1
     with torch.no_grad():
         for name, param in model_q.named_parameters():
             if param.dim() >= 2:
@@ -357,12 +383,7 @@ def quantize_model(model):
                 shape[0] = param.size(0)
                 abs_max = param.abs().flatten(1).max(dim=1).values.clamp(min=1e-8)
                 abs_max = abs_max.view(shape)
-                scale = abs_max / (-qmin)  # abs_max / 8
-                param.copy_(torch.clamp(torch.round(param / scale), qmin, qmax) * scale)
-            else:
-                # Bias / BN params: per-tensor
-                abs_max = param.abs().max().clamp(min=1e-8)
-                scale = abs_max / (-qmin)
+                scale = abs_max / qmax
                 param.copy_(torch.clamp(torch.round(param / scale), qmin, qmax) * scale)
     return model_q
 
@@ -465,16 +486,16 @@ def main():
     print(f"Forget train samples: {len(forget_trainset)}, Retain train samples: {len(retain_trainset)}")
     print(f"Forget test samples: {len(forget_testset)}, Retain test samples: {len(retain_testset)}")
 
-    # Step 1: Train base model
-    base_model, base_retain_acc, base_forget_acc = train_base_model()
+    # Step 1: Load or train base model
+    base_model, base_retain_acc, base_forget_acc = get_or_train_base_model()
 
     # Step 2: Unlearning
     ga_model, ga_hist, ga_retain, ga_forget = unlearn_unconstrained_ga(base_model)
-    gagdr_model, gagdr_hist, gagdr_retain, gagdr_forget = unlearn_ga_gdr(base_model, 0.02)
+    gagdr_model, gagdr_hist, gagdr_retain, gagdr_forget = unlearn_ga_gdr(base_model, GDR_LAMBDA)
 
     # Step 3: Quantization attack
     print("\n" + "=" * 60)
-    print("Step 3: Quantization Attack (4-bit per-channel PTQ)")
+    print(f"Step 3: Quantization Attack ({QUANT_BITS}-bit per-channel PTQ)")
     print("=" * 60)
 
     ga_quant = quantize_model(ga_model)
@@ -505,6 +526,7 @@ def main():
     # Collect all metrics
     metrics = {
         "Base Model": {"retain": base_retain_acc, "forget": base_forget_acc},
+        "Base + Quantized": {"retain": base_q_retain, "forget": base_q_forget},
         "Unlearned (GA)": {"retain": ga_retain, "forget": ga_forget},
         "Unlearned (GA+GDR)": {"retain": gagdr_retain, "forget": gagdr_forget},
         "GA + Quantized": {"retain": ga_q_retain, "forget": ga_q_forget},
