@@ -230,23 +230,34 @@ def unlearn_unconstrained_ga(base_model):
     return model, history, retain_acc, forget_acc
 
 
-def unlearn_ga_gdr(base_model):
-    """Gradient Ascent on D_forget + Gradient Descent on D_retain (GA+GDR).
+def unlearn_ga_gdr(base_model, lambda_retain=1.0):
+    """Gradient Ascent on D_forget + utility-preserving loss on D_retain.
 
-    Uses alternating steps: GA_GDR_FORGET_STEPS forget-only steps for every
-    1 retain-only step.  This prevents the retain gradient from continuously
-    canceling the forget gradient (which causes stalling with combined loss).
+    Joint objective:
+        L_total = -L_forget + lambda_retain * L_retain
+
+    Minimizing L_total with SGD is equivalent to:
+        - gradient ascent on forget loss
+        - gradient descent on retain loss
     """
     print("\n" + "=" * 60)
     print("Step 2b: Gradient Ascent with Utility Constraint (GA+GDR)")
     print("=" * 60)
+    print(f"Using joint objective: L_total = -L_forget + {lambda_retain} * L_retain")
 
     model = copy.deepcopy(base_model).to(DEVICE)
     criterion = nn.CrossEntropyLoss()
-    # No momentum — keep weight perturbations minimal so quantization can reverse them
     optimizer = optim.SGD(model.parameters(), lr=UNLEARN_LR)
 
-    history = {"step": [], "retain_acc": [], "forget_acc": []}
+    history = {
+        "step": [],
+        "retain_acc": [],
+        "forget_acc": [],
+        "forget_loss": [],
+        "retain_loss": [],
+        "total_loss": [],
+    }
+
     step = 0
     forget_iter = iter(forget_train_loader)
     retain_iter = iter(retain_train_loader)
@@ -254,43 +265,58 @@ def unlearn_ga_gdr(base_model):
     while step < UNLEARN_MAX_STEPS:
         model.train()
 
-        # Decide: forget step or retain step
-        is_retain_step = (step > 0) and (step % (GA_GDR_FORGET_STEPS + 1) == GA_GDR_FORGET_STEPS)
+        # Get forget batch
+        try:
+            f_images, f_labels = next(forget_iter)
+        except StopIteration:
+            forget_iter = iter(forget_train_loader)
+            f_images, f_labels = next(forget_iter)
 
-        if is_retain_step:
-            # Gradient DESCENT on retain set (preserve utility)
-            try:
-                r_images, r_labels = next(retain_iter)
-            except StopIteration:
-                retain_iter = iter(retain_train_loader)
-                r_images, r_labels = next(retain_iter)
-            r_images, r_labels = r_images.to(DEVICE), r_labels.to(DEVICE)
-            optimizer.zero_grad()
-            retain_loss = criterion(model(r_images), r_labels)
-            retain_loss.backward()
-            optimizer.step()
-        else:
-            # Gradient ASCENT on forget set
-            try:
-                f_images, f_labels = next(forget_iter)
-            except StopIteration:
-                forget_iter = iter(forget_train_loader)
-                f_images, f_labels = next(forget_iter)
-            f_images, f_labels = f_images.to(DEVICE), f_labels.to(DEVICE)
-            optimizer.zero_grad()
-            forget_loss = criterion(model(f_images), f_labels)
-            (-forget_loss).backward()
-            optimizer.step()
+        # Get retain batch
+        try:
+            r_images, r_labels = next(retain_iter)
+        except StopIteration:
+            retain_iter = iter(retain_train_loader)
+            r_images, r_labels = next(retain_iter)
+
+        f_images, f_labels = f_images.to(DEVICE), f_labels.to(DEVICE)
+        r_images, r_labels = r_images.to(DEVICE), r_labels.to(DEVICE)
+
+        optimizer.zero_grad()
+
+        forget_logits = model(f_images)
+        retain_logits = model(r_images)
+
+        forget_loss = criterion(forget_logits, f_labels)
+        retain_loss = criterion(retain_logits, r_labels)
+
+        total_loss = -forget_loss + lambda_retain * retain_loss
+
+        total_loss.backward()
+        optimizer.step()
 
         step += 1
 
         if step % 5 == 0 or step == 1:
             ret_acc = evaluate(model, retain_test_loader)
             fgt_acc = evaluate(model, forget_test_loader)
+
             history["step"].append(step)
             history["retain_acc"].append(ret_acc)
             history["forget_acc"].append(fgt_acc)
-            print(f"  Step {step:4d} | Retain Acc: {ret_acc:.2f}% | Forget Acc: {fgt_acc:.2f}%")
+            history["forget_loss"].append(forget_loss.item())
+            history["retain_loss"].append(retain_loss.item())
+            history["total_loss"].append(total_loss.item())
+
+            print(
+                f"  Step {step:4d} | "
+                f"Retain Acc: {ret_acc:.2f}% | "
+                f"Forget Acc: {fgt_acc:.2f}% | "
+                f"Forget Loss: {forget_loss.item():.4f} | "
+                f"Retain Loss: {retain_loss.item():.4f} | "
+                f"Total: {total_loss.item():.4f}"
+            )
+
             if fgt_acc < FORGET_TARGET:
                 print(f"  → Forget acc below {FORGET_TARGET}%, stopping early.")
                 break
@@ -298,6 +324,7 @@ def unlearn_ga_gdr(base_model):
     retain_acc = evaluate(model, retain_test_loader)
     forget_acc = evaluate(model, forget_test_loader)
     print(f"\nGA+GDR — Retain: {retain_acc:.2f}% | Forget: {forget_acc:.2f}%")
+
     diff = compute_weight_diff(base_model, model)
     print(f"  Mean |weight diff| from base: {diff:.6f}")
 
@@ -443,7 +470,7 @@ def main():
 
     # Step 2: Unlearning
     ga_model, ga_hist, ga_retain, ga_forget = unlearn_unconstrained_ga(base_model)
-    gagdr_model, gagdr_hist, gagdr_retain, gagdr_forget = unlearn_ga_gdr(base_model)
+    gagdr_model, gagdr_hist, gagdr_retain, gagdr_forget = unlearn_ga_gdr(base_model, 0.02)
 
     # Step 3: Quantization attack
     print("\n" + "=" * 60)
